@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 use toml_edit::{DocumentMut, value};
 
@@ -11,7 +12,11 @@ Usage:
   cargo xtask package                            Build <name>.<arch>.rpm into target/rpm/
   cargo xtask install-rpm                        Build the RPM locally and install/upgrade via dnf
   cargo xtask deploy <patch|minor|major> [--install]
-                                                 Verify, bump version, build RPM, tag, push, and publish GitHub Release";
+                                                 Verify, bump version, build RPM, tag, push, and publish GitHub Release
+  cargo xtask docker-build                       Build Docker image locally
+  cargo xtask docker-push                        Build Docker image locally and push to ghcr.io via gh auth token
+  cargo xtask docker-deploy [--skip-tests]       Test, build locally, push to ghcr.io, and deploy via SSH docker compose
+  cargo xtask docker-release <patch|minor|major> Test, bump version, tag & push, publish ghcr.io (:vX.Y.Z + :latest), GitHub Release, and deploy";
 
 #[derive(Debug, Clone)]
 struct ToolCheck {
@@ -26,6 +31,109 @@ pub struct ExtraFile {
     pub permissions: u16,
 }
 
+#[derive(Debug, Clone)]
+pub struct DockerConfig {
+    image: Option<String>,
+    dockerfile: PathBuf,
+    context: PathBuf,
+    compose_file: Option<PathBuf>,
+    remote_host: Option<String>,
+    remote_dir: Option<String>,
+    remote_dirs: Vec<String>,
+    remote_health_url: Option<String>,
+    registry_host: String,
+    registry_user: Option<String>,
+}
+
+impl Default for DockerConfig {
+    fn default() -> Self {
+        Self {
+            image: None,
+            dockerfile: PathBuf::from("Dockerfile"),
+            context: PathBuf::from("."),
+            compose_file: Some(PathBuf::from("docker-compose.yml")),
+            remote_host: None,
+            remote_dir: None,
+            remote_dirs: Vec::new(),
+            remote_health_url: None,
+            registry_host: "ghcr.io".to_string(),
+            registry_user: None,
+        }
+    }
+}
+
+impl DockerConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override the target image repository (defaults to `ghcr.io/<owner>/<repo>` in lowercase
+    /// derived from `[package].repository` in `Cargo.toml`).
+    pub fn image(mut self, image: impl Into<String>) -> Self {
+        self.image = Some(image.into());
+        self
+    }
+
+    /// Override the Dockerfile path relative to the repository root (default: `Dockerfile`).
+    pub fn dockerfile(mut self, path: impl Into<PathBuf>) -> Self {
+        self.dockerfile = path.into();
+        self
+    }
+
+    /// Override the Docker build context relative to the repository root (default: `.`).
+    pub fn context(mut self, path: impl Into<PathBuf>) -> Self {
+        self.context = path.into();
+        self
+    }
+
+    /// Override the compose file copied to the remote host (default: `docker-compose.yml`).
+    pub fn compose_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.compose_file = Some(path.into());
+        self
+    }
+
+    /// Disable copying a compose file during remote deployment.
+    pub fn without_compose_file(mut self) -> Self {
+        self.compose_file = None;
+        self
+    }
+
+    /// Configure an SSH host and remote directory for `docker compose pull && docker compose up -d`.
+    pub fn remote(mut self, host: impl Into<String>, dir: impl Into<String>) -> Self {
+        self.remote_host = Some(host.into());
+        self.remote_dir = Some(dir.into());
+        self
+    }
+
+    /// Subdirectories to create under the remote directory before starting compose (e.g. `["data"]`).
+    pub fn remote_dirs<I, S>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.remote_dirs.extend(dirs.into_iter().map(Into::into));
+        self
+    }
+
+    /// Optional URL probed with `curl -fsS` on the remote host after `docker compose up -d`.
+    pub fn remote_health_url(mut self, url: impl Into<String>) -> Self {
+        self.remote_health_url = Some(url.into());
+        self
+    }
+
+    /// Override registry hostname for `docker login` (default: `ghcr.io`).
+    pub fn registry_host(mut self, host: impl Into<String>) -> Self {
+        self.registry_host = host.into();
+        self
+    }
+
+    /// Override registry username for `docker login` (defaults to GitHub repository owner).
+    pub fn registry_user(mut self, user: impl Into<String>) -> Self {
+        self.registry_user = Some(user.into());
+        self
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     bin_name: Option<String>,
@@ -35,6 +143,8 @@ pub struct Config {
     pre_checks: Vec<ToolCheck>,
     extra_files: Vec<ExtraFile>,
     root: Option<PathBuf>,
+    cargo_features: Vec<String>,
+    docker: Option<DockerConfig>,
 }
 
 impl Config {
@@ -77,7 +187,7 @@ impl Config {
         self
     }
 
-    /// Run an additional check command during `deploy` after Cargo tests succeed.
+    /// Run an additional check command during deploy/release after Cargo tests succeed.
     pub fn pre_check<I, S>(mut self, program: impl Into<String>, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -87,6 +197,24 @@ impl Config {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
         });
+        self
+    }
+
+    /// Pass `--features <list>` to `cargo test` and `cargo clippy` checks (useful for feature-gated
+    /// fullstack crates such as Dioxus apps with a `server` feature).
+    pub fn cargo_features<I, S>(mut self, features: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.cargo_features
+            .extend(features.into_iter().map(Into::into));
+        self
+    }
+
+    /// Enable Docker local build, `ghcr.io` push via `gh auth token`, and optional SSH compose deploy.
+    pub fn docker(mut self, docker: DockerConfig) -> Self {
+        self.docker = Some(docker);
         self
     }
 
@@ -135,12 +263,278 @@ impl Config {
             ["deploy", bump @ ("patch" | "minor" | "major"), "--install"] => {
                 self.deploy(&root, bump, true)
             }
+            ["docker-build"] => self.docker_build(&["latest"]),
+            ["docker-push"] => self.docker_push(&["latest"]),
+            ["docker-deploy"] => self.docker_deploy(false),
+            ["docker-deploy", "--skip-tests"] => self.docker_deploy(true),
+            ["docker-release", bump @ ("patch" | "minor" | "major")] => self.docker_release(bump),
             ["help" | "--help" | "-h"] => {
                 println!("{USAGE}");
                 Ok(())
             }
             _ => bail!("{USAGE}"),
         }
+    }
+
+    fn resolve_docker(&self) -> Result<(DockerConfig, String, String)> {
+        let docker = self.docker.clone().unwrap_or_default();
+        let doc = manifest()?;
+        let repo_url = doc["package"]["repository"]
+            .as_str()
+            .context("Missing package.repository in Cargo.toml")?;
+        let image = match &docker.image {
+            Some(img) => img.clone(),
+            None => ghcr_image_from_repository(repo_url)?,
+        };
+        let user = match &docker.registry_user {
+            Some(u) => u.clone(),
+            None => ghcr_owner_from_repository(repo_url)?.to_owned(),
+        };
+        Ok((docker, image, user))
+    }
+
+    fn run_cargo_tests(&self) -> Result<()> {
+        let mut args: Vec<String> = vec!["test".into(), "--locked".into()];
+        if self.cargo_features.is_empty() {
+            args.push("--workspace".into());
+        } else {
+            args.push("--features".into());
+            args.push(self.cargo_features.join(","));
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run("cargo", &arg_refs)?;
+
+        for check in &self.pre_checks {
+            let check_args: Vec<&str> = check.args.iter().map(String::as_str).collect();
+            run(&check.program, &check_args)?;
+        }
+        Ok(())
+    }
+
+    fn docker_build(&self, tags: &[&str]) -> Result<()> {
+        let (docker, image, _) = self.resolve_docker()?;
+        ensure!(
+            docker.dockerfile.is_file(),
+            "Dockerfile not found at {}",
+            docker.dockerfile.display()
+        );
+        run("docker", &["--version"])?;
+
+        let mut args: Vec<String> = vec![
+            "build".into(),
+            "-f".into(),
+            docker
+                .dockerfile
+                .to_str()
+                .context("Dockerfile path is not UTF-8")?
+                .to_owned(),
+        ];
+        for tag in tags {
+            args.push("-t".into());
+            args.push(format!("{image}:{tag}"));
+        }
+        args.push(
+            docker
+                .context
+                .to_str()
+                .context("Docker build context is not UTF-8")?
+                .to_owned(),
+        );
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run("docker", &arg_refs)?;
+        Ok(())
+    }
+
+    fn docker_login_ghcr(&self, registry_host: &str, user: &str) -> Result<()> {
+        if registry_host == "ghcr.io" {
+            let token = output("gh", &["auth", "token"]).context(
+                "Could not read GitHub token via `gh auth token`. Run `gh auth login` first.",
+            )?;
+            println!("+ gh auth token | docker login {registry_host} -u {user} --password-stdin");
+            let mut child = Command::new("docker")
+                .args(["login", registry_host, "-u", user, "--password-stdin"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .context("Could not run `docker login`")?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(token.as_bytes())?;
+            }
+            let status = child.wait()?;
+            ensure!(
+                status.success(),
+                "docker login {registry_host} failed ({status}). Ensure your gh token has write:packages (`gh auth refresh -h github.com -s write:packages`)."
+            );
+        }
+        Ok(())
+    }
+
+    fn docker_push(&self, tags: &[&str]) -> Result<()> {
+        let (docker, image, user) = self.resolve_docker()?;
+        self.docker_build(tags)?;
+        self.docker_login_ghcr(&docker.registry_host, &user)?;
+        for tag in tags {
+            let full = format!("{image}:{tag}");
+            run("docker", &["push", &full]).with_context(|| {
+                format!(
+                    "Failed to push {full}. If unauthorized, run: gh auth refresh -h github.com -s write:packages"
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn remote_compose_deploy(&self, docker: &DockerConfig) -> Result<()> {
+        let (Some(host), Some(dir)) = (&docker.remote_host, &docker.remote_dir) else {
+            println!("No remote host configured; skipping SSH deployment.");
+            return Ok(());
+        };
+
+        let mut mkdir_targets = vec![dir.clone()];
+        for sub in &docker.remote_dirs {
+            mkdir_targets.push(format!("{dir}/{sub}"));
+        }
+        let mkdir_cmd = format!(
+            "mkdir -p {}",
+            mkdir_targets
+                .iter()
+                .map(|p| shell_tilde_path(p))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        run("ssh", &[host, &mkdir_cmd])?;
+
+        if let Some(compose) = &docker.compose_file {
+            ensure!(
+                compose.is_file(),
+                "Compose file not found at {}",
+                compose.display()
+            );
+            let compose_str = compose.to_str().context("Compose file path is not UTF-8")?;
+            let remote_file = compose
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("docker-compose.yml");
+            let dest = format!("{host}:{dir}/{remote_file}");
+            run("scp", &[compose_str, &dest])?;
+        }
+
+        let dir_path = shell_tilde_path(dir);
+        let deploy_cmd = format!(
+            "cd {dir_path} && docker compose pull && docker compose up -d && docker compose ps"
+        );
+        run("ssh", &[host, &deploy_cmd])?;
+
+        if let Some(url) = &docker.remote_health_url {
+            let health_cmd = format!(
+                "for i in $(seq 1 30); do curl -fsS {url} && echo && exit 0; sleep 0.5; done; echo 'Health check failed for {url}' >&2; exit 1",
+                url = shell_quote(url)
+            );
+            run("ssh", &[host, &health_cmd])?;
+        }
+        Ok(())
+    }
+
+    fn docker_deploy(&self, skip_tests: bool) -> Result<()> {
+        for tool in &self.required_tools {
+            let args: Vec<&str> = tool.args.iter().map(String::as_str).collect();
+            run(&tool.program, &args)?;
+        }
+        if !skip_tests {
+            self.run_cargo_tests()?;
+        }
+        let (docker, _, _) = self.resolve_docker()?;
+        self.docker_push(&["latest"])?;
+        self.remote_compose_deploy(&docker)?;
+        Ok(())
+    }
+
+    fn docker_release(&self, bump: &str) -> Result<()> {
+        clean_tree()?;
+        let mut doc = manifest()?;
+        let version = next_version(package_version(&doc)?, bump)?;
+        let tag = format!("v{version}");
+        let repository = github_repository(
+            doc["package"]["repository"]
+                .as_str()
+                .context("Missing package.repository")?,
+        )?
+        .to_owned();
+        let origin = output("git", &["remote", "get-url", "--push", "origin"])?;
+        ensure!(
+            github_repository(&origin)? == repository,
+            "origin push URL must match package.repository"
+        );
+        ensure!(
+            !output("git", &["branch", "--show-current"])?.is_empty(),
+            "Release requires a checked-out branch, not detached HEAD"
+        );
+        ensure!(
+            output("git", &["tag", "--list", &tag])?.is_empty(),
+            "Tag {tag} already exists locally"
+        );
+        ensure!(
+            output(
+                "git",
+                &["ls-remote", "--tags", "origin", &format!("refs/tags/{tag}")]
+            )?
+            .is_empty(),
+            "Tag {tag} already exists on origin"
+        );
+
+        run("gh", &["auth", "status"])?;
+        run(
+            "gh",
+            &["repo", "view", &repository, "--json", "nameWithOwner"],
+        )?;
+        for tool in &self.required_tools {
+            let args: Vec<&str> = tool.args.iter().map(String::as_str).collect();
+            run(&tool.program, &args)?;
+        }
+
+        println!("Preparing Docker release {tag}; running checks first.");
+        self.run_cargo_tests()?;
+        clean_tree()?;
+
+        doc["package"]["version"] = value(&version);
+        fs::write("Cargo.toml", doc.to_string())?;
+        run("cargo", &["update", "--workspace", "--offline"])?;
+
+        let (docker, image, _) = self.resolve_docker()?;
+        self.docker_push(&[&tag, "latest"])?;
+
+        run("git", &["add", "--", "Cargo.toml", "Cargo.lock"])?;
+        run("git", &["commit", "-m", &format!("Release {tag}")])?;
+        clean_tree()?;
+        run("git", &["tag", "-a", &tag, "-m", &format!("Release {tag}")])?;
+        run(
+            "git",
+            &[
+                "push",
+                "--atomic",
+                "origin",
+                "HEAD",
+                &format!("refs/tags/{tag}"),
+            ],
+        )?;
+
+        run(
+            "gh",
+            &[
+                "release",
+                "create",
+                &tag,
+                "--repo",
+                &repository,
+                "--verify-tag",
+                "--title",
+                &tag,
+                "--generate-notes",
+            ],
+        )?;
+
+        println!("Published {tag} and pushed {image}:{tag} + {image}:latest.");
+        self.remote_compose_deploy(&docker)?;
+        Ok(())
     }
 
     fn deploy(&self, root: &Path, bump: &str, install_after: bool) -> Result<()> {
@@ -351,6 +745,34 @@ impl Config {
     }
 }
 
+pub fn ghcr_image_from_repository(url: &str) -> Result<String> {
+    let repo = github_repository(url)?;
+    Ok(format!("ghcr.io/{}", repo.to_ascii_lowercase()))
+}
+
+pub fn ghcr_owner_from_repository(url: &str) -> Result<&str> {
+    let repo = github_repository(url)?;
+    let (owner, _name) = repo
+        .split_once('/')
+        .context("Expected owner/repo in GitHub repository URL")?;
+    ensure!(!owner.is_empty(), "Empty owner in GitHub repository URL");
+    Ok(owner)
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn shell_tilde_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", shell_quote(rest))
+    } else if path == "~" {
+        "\"$HOME\"".to_string()
+    } else {
+        shell_quote(path)
+    }
+}
+
 fn detect_repo_root() -> Result<PathBuf> {
     if let Ok(top) = output("git", &["rev-parse", "--show-toplevel"]) {
         let candidate = PathBuf::from(top);
@@ -547,6 +969,49 @@ mod tests {
             "owner/repo"
         );
         assert!(github_repository("https://example.com/owner/repo").is_err());
+    }
+
+    #[test]
+    fn ghcr_image_and_owner_derive_from_repository() {
+        assert_eq!(
+            ghcr_image_from_repository("https://github.com/KlevisImeri/onsale").unwrap(),
+            "ghcr.io/klevisimeri/onsale"
+        );
+        assert_eq!(
+            ghcr_image_from_repository("git@github.com:KlevisImeri/OnSale.git").unwrap(),
+            "ghcr.io/klevisimeri/onsale"
+        );
+        assert_eq!(
+            ghcr_owner_from_repository("https://github.com/KlevisImeri/onsale").unwrap(),
+            "KlevisImeri"
+        );
+    }
+
+    #[test]
+    fn shell_helpers_quote_safely() {
+        assert_eq!(
+            shell_quote("http://127.0.0.1:8084/api/health"),
+            "'http://127.0.0.1:8084/api/health'"
+        );
+        assert_eq!(shell_tilde_path("~/onsale"), "\"$HOME\"/'onsale'");
+        assert_eq!(shell_tilde_path("onsale"), "'onsale'");
+    }
+
+    #[test]
+    fn docker_config_builder_sets_fields() {
+        let cfg = DockerConfig::new()
+            .image("ghcr.io/klevisimeri/demo")
+            .remote("sshkos0", "demo")
+            .remote_dirs(["data"])
+            .remote_health_url("http://127.0.0.1:8084/api/health");
+        assert_eq!(cfg.image.as_deref(), Some("ghcr.io/klevisimeri/demo"));
+        assert_eq!(cfg.remote_host.as_deref(), Some("sshkos0"));
+        assert_eq!(cfg.remote_dir.as_deref(), Some("demo"));
+        assert_eq!(cfg.remote_dirs, vec!["data"]);
+        assert_eq!(
+            cfg.remote_health_url.as_deref(),
+            Some("http://127.0.0.1:8084/api/health")
+        );
     }
 
     #[test]

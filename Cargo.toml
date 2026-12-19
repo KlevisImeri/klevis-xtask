@@ -1,10 +1,10 @@
 [package]
 name = "klevis-xtask"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 authors = ["Klevis Imeri"]
-description = "Shared cargo-xtask release and RPM packaging helpers for Rust CLI projects"
+description = "Shared cargo-xtask release, RPM packaging, and Docker/GHCR deployment helpers for Rust projects"
 repository = "https://github.com/KlevisImeri/klevis-xtask"
 
 [dependencies]
